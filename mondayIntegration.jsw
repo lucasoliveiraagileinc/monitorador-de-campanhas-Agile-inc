@@ -1,0 +1,480 @@
+// ============================================================
+//  mondayIntegration.jsw
+//  Agile School — Monitoramento de Campanhas
+//  Integração Wix Velo → monday.com (Board ID: 18407785479)
+//  API monday.com v2 (GraphQL)
+// ============================================================
+
+import { getSecret } from "wix-secrets-backend";
+import wixData from "wix-data";
+
+// ─────────────────────────────────────────────────────────────
+//  CONSTANTES
+// ─────────────────────────────────────────────────────────────
+const MONDAY_BOARD_ID = "18407785479";
+const MONDAY_API_URL  = "https://api.monday.com/v2";
+
+// Mapeamento de colunas do board
+const COLUMNS = {
+  visitas:          "numeric_mm27cz9k",
+  leads:            "numeric_mm276gkt",
+  origem:           "color_mm275pb5",
+  data:             "date_mm27s5g8",
+  taxaClique:       "numeric_mm2722dr",
+  dataEnvio:        "date_mm275cr8",
+  observacoes:      "text_mm273pep",
+  taxaConversao:    "numeric_mm27ybpd",
+  bounceRate:       "numeric_mm276tkb",
+  segmento:         "dropdown_mm27d1dm",
+  status:           "color_mm27ahj4",
+  taxaAbertura:     "numeric_mm275y01",
+  responsavel:      "multiple_person_mm27xw56",
+  assunto:          "text_mm27k294",
+};
+
+// ─────────────────────────────────────────────────────────────
+//  UTILITÁRIOS DE VALIDAÇÃO
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Retorna o número ou 0 se inválido.
+ */
+function safeNum(val) {
+  const n = parseFloat(val);
+  return isNaN(n) ? 0 : n;
+}
+
+/**
+ * Retorna a string ou "" se nula/undefined.
+ */
+function safeStr(val) {
+  if (val === null || val === undefined) return "";
+  return String(val).trim();
+}
+
+/**
+ * Formata datas para o padrão da monday.com: "YYYY-MM-DD".
+ * Aceita Date, string ISO ou null.
+ */
+function safeDate(val) {
+  if (!val) return null;
+  try {
+    const d = val instanceof Date ? val : new Date(val);
+    if (isNaN(d.getTime())) return null;
+    return d.toISOString().split("T")[0];
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Formata o campo multiple_person da monday.
+ * Espera um array de IDs de usuários da monday (inteiros).
+ *
+ * Exemplo de retorno:
+ *   { "personsAndTeams": [{ "id": 12345678, "kind": "person" }] }
+ */
+function formatPersonColumn(userIds = []) {
+  if (!Array.isArray(userIds) || userIds.length === 0) return null;
+  return {
+    personsAndTeams: userIds
+      .filter((id) => id && !isNaN(Number(id)))
+      .map((id) => ({ id: Number(id), kind: "person" })),
+  };
+}
+
+/**
+ * Formata o campo dropdown da monday.
+ * Espera um array de labels (strings) já cadastradas no board.
+ *
+ * Exemplo de retorno:
+ *   { "labels": ["Email", "Pago"] }
+ */
+function formatDropdownColumn(labels = []) {
+  if (!Array.isArray(labels) || labels.length === 0) return null;
+  const clean = labels.map((l) => safeStr(l)).filter(Boolean);
+  return clean.length ? { labels: clean } : null;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  MONTAGEM DO OBJETO column_values
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Constrói o objeto column_values omitindo chaves com valor nulo/vazio.
+ *
+ * @param {Object} campaign - dados da campanha vindos do Wix ou manualmente.
+ * @returns {Object} - pronto para ser serializado e enviado à API.
+ */
+function buildColumnValues(campaign) {
+  const cv = {};
+
+  // ── Numéricos ──────────────────────────────────────────────
+  cv[COLUMNS.visitas]       = safeNum(campaign.visits);
+  cv[COLUMNS.leads]         = safeNum(campaign.leads);
+  cv[COLUMNS.taxaClique]    = safeNum(campaign.clickRate);
+  cv[COLUMNS.taxaConversao] = safeNum(campaign.conversionRate);
+  cv[COLUMNS.bounceRate]    = safeNum(campaign.bounceRate);
+  cv[COLUMNS.taxaAbertura]  = safeNum(campaign.openRate);
+
+  // ── Textos ─────────────────────────────────────────────────
+  const obs     = safeStr(campaign.observations);
+  const assunto = safeStr(campaign.subject);
+  if (obs)     cv[COLUMNS.observacoes] = obs;
+  if (assunto) cv[COLUMNS.assunto]     = assunto;
+
+  // ── Status / Origem (color columns) ────────────────────────
+  // A monday espera: { "label": "Nome do Label" }
+  const origem = safeStr(campaign.origin);
+  const status = safeStr(campaign.status);
+  if (origem) cv[COLUMNS.origem] = { label: origem };
+  if (status) cv[COLUMNS.status] = { label: status };
+
+  // ── Datas ──────────────────────────────────────────────────
+  const dataFormatada      = safeDate(campaign.date);
+  const dataEnvioFormatada = safeDate(campaign.sendDate);
+  if (dataFormatada)      cv[COLUMNS.data]      = { date: dataFormatada };
+  if (dataEnvioFormatada) cv[COLUMNS.dataEnvio] = { date: dataEnvioFormatada };
+
+  // ── Múltiplas Pessoas ──────────────────────────────────────
+  // campaign.ownerIds deve ser um array de IDs de usuários monday
+  // Ex.: [12345678, 87654321]
+  const pessoa = formatPersonColumn(campaign.ownerIds);
+  if (pessoa) cv[COLUMNS.responsavel] = pessoa;
+
+  // ── Dropdown (Segmento) ────────────────────────────────────
+  // campaign.segments deve ser um array de strings com os labels cadastrados
+  // Ex.: ["B2B", "Leads Frios"]
+  const dropdown = formatDropdownColumn(campaign.segments);
+  if (dropdown) cv[COLUMNS.segmento] = dropdown;
+
+  return cv;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  CHAMADA À API MONDAY.COM
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Cria um item no board da monday.com via GraphQL.
+ *
+ * @param {string} itemName      - Nome do item (coluna "name").
+ * @param {Object} columnValues  - Objeto já formatado (buildColumnValues).
+ * @returns {Object}             - Resposta da API.
+ */
+async function createMondayItem(itemName, columnValues) {
+  const token = await getSecret("MONDAY_API_TOKEN");
+
+  // Serializa e escapa aspas para evitar quebra no GraphQL
+  const cvJson = JSON.stringify(JSON.stringify(columnValues));
+
+  const mutation = `
+    mutation {
+      create_item(
+        board_id: ${MONDAY_BOARD_ID},
+        item_name: ${JSON.stringify(itemName)},
+        column_values: ${cvJson}
+      ) {
+        id
+        name
+        created_at
+      }
+    }
+  `;
+
+  const response = await fetch(MONDAY_API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": token,
+      "API-Version":   "2023-10",
+    },
+    body: JSON.stringify({ query: mutation }),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`monday.com HTTP ${response.status}: ${errText}`);
+  }
+
+  const result = await response.json();
+
+  if (result.errors && result.errors.length > 0) {
+    throw new Error(`monday.com API Error: ${JSON.stringify(result.errors)}`);
+  }
+
+  return result.data.create_item;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  BUSCA DE MÉTRICAS — WIX ANALYTICS BACKEND
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Simula a busca de métricas de tráfego e campanhas pagas do Wix.
+ * Substitua pelo SDK real quando disponível no seu plano Wix.
+ *
+ * O Wix Analytics Backend expõe dados via wix-analytics-backend (módulo
+ * ainda em acesso limitado/beta). Use queryAnalyticsData() quando disponível.
+ *
+ * @returns {Array} - lista de campanhas com métricas.
+ */
+async function fetchWixCampaignMetrics() {
+  /*
+   * ── Exemplo com wix-analytics-backend (quando disponível) ──
+   *
+   * import { queryAnalyticsData } from "wix-analytics-backend";
+   *
+   * const data = await queryAnalyticsData({
+   *   namespace: "paid_campaigns",
+   *   dateRange: { from: startOfToday(), to: endOfToday() },
+   * });
+   *
+   * return data.items.map(item => ({
+   *   name:           item.campaignName,
+   *   visits:         item.sessions,
+   *   leads:          item.conversions,
+   *   clickRate:      item.ctr,
+   *   bounceRate:     item.bounceRate,
+   *   conversionRate: item.conversionRate,
+   *   origin:         "Pago",
+   *   status:         "Ativa",
+   *   date:           new Date(),
+   * }));
+   */
+
+  // ── Fallback / mock para desenvolvimento ───────────────────
+  return [
+    {
+      name:           "Campanha Google Ads — Abril 2025",
+      visits:         1240,
+      leads:          87,
+      clickRate:      3.2,
+      bounceRate:     42.5,
+      conversionRate: 7.0,
+      openRate:       0,
+      origin:         "Pago",
+      status:         "Ativa",
+      date:           new Date(),
+      sendDate:       null,
+      subject:        "",
+      observations:   "Campanha de awareness — público frio",
+      ownerIds:       [],           // Substitua pelos IDs reais dos usuários monday
+      segments:       ["B2B"],
+    },
+  ];
+}
+
+// ─────────────────────────────────────────────────────────────
+//  BUSCA DE CAMPANHAS — WIX MARKETING BACKEND
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Busca campanhas de Email Marketing via wix-marketing-backend
+ * e verifica se há novas não sincronizadas (usando coleção Wix Data
+ * como cache de IDs já enviados).
+ *
+ * @returns {Array} - lista de novas campanhas detectadas.
+ */
+async function fetchNewEmailCampaigns() {
+  /*
+   * ── Exemplo com wix-marketing-backend ──────────────────────
+   *
+   * import { campaigns } from "wix-marketing-backend";
+   *
+   * const result = await campaigns.listCampaigns({ limit: 20 });
+   * const allCampaigns = result.campaigns || [];
+   *
+   * // Busca IDs já sincronizados na coleção "SyncedCampaigns"
+   * const synced = await wixData.query("SyncedCampaigns").find();
+   * const syncedIds = new Set(synced.items.map(i => i.campaignId));
+   *
+   * return allCampaigns
+   *   .filter(c => !syncedIds.has(c.campaignId))
+   *   .map(c => ({
+   *     campaignId:     c.campaignId,
+   *     name:           c.title,
+   *     subject:        c.subject,
+   *     sendDate:       c.sentDate,
+   *     openRate:       c.statistics?.openRate   || 0,
+   *     clickRate:      c.statistics?.clickRate  || 0,
+   *     bounceRate:     c.statistics?.bounceRate || 0,
+   *     leads:          c.statistics?.conversions || 0,
+   *     visits:         c.statistics?.clicks || 0,
+   *     conversionRate: 0,
+   *     origin:         "Email",
+   *     status:         "Enviada",
+   *     date:           new Date(),
+   *     observations:   "",
+   *     ownerIds:       [],
+   *     segments:       ["Newsletter"],
+   *   }));
+   */
+
+  // ── Fallback / mock para desenvolvimento ───────────────────
+  return [
+    {
+      campaignId:     "email-001",
+      name:           "Newsletter Abril 2025 — Agile School",
+      subject:        "🚀 Novidades do mês: cursos e workshops",
+      sendDate:       new Date("2025-04-05"),
+      openRate:       28.4,
+      clickRate:      5.1,
+      bounceRate:     1.2,
+      leads:          34,
+      visits:         610,
+      conversionRate: 5.6,
+      origin:         "Email",
+      status:         "Enviada",
+      date:           new Date(),
+      observations:   "Segmento lista premium",
+      ownerIds:       [],           // Substitua pelos IDs reais
+      segments:       ["B2C", "Newsletter"],
+    },
+  ];
+}
+
+/**
+ * Salva o ID da campanha na coleção Wix Data para evitar duplicatas.
+ */
+async function markCampaignAsSynced(campaignId) {
+  await wixData.insert("SyncedCampaigns", {
+    campaignId,
+    syncedAt: new Date(),
+  });
+}
+
+// ─────────────────────────────────────────────────────────────
+//  FUNÇÕES PÚBLICAS (chamáveis do frontend ou de jobs)
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * Sincroniza métricas de campanhas pagas (Wix Ads) com o monday.com.
+ * Chamada pelo job diário ou manualmente pelo frontend.
+ */
+export async function syncPaidCampaigns() {
+  const results = { success: [], errors: [] };
+
+  try {
+    const campaigns = await fetchWixCampaignMetrics();
+
+    for (const campaign of campaigns) {
+      try {
+        const cv   = buildColumnValues(campaign);
+        const item = await createMondayItem(campaign.name, cv);
+        results.success.push({ name: campaign.name, mondayId: item.id });
+        console.log(`✅ Item criado no monday: ${item.name} (ID: ${item.id})`);
+      } catch (err) {
+        results.errors.push({ name: campaign.name, error: err.message });
+        console.error(`❌ Erro ao criar item "${campaign.name}":`, err.message);
+      }
+    }
+  } catch (err) {
+    console.error("Erro ao buscar métricas Wix:", err.message);
+    results.errors.push({ name: "fetchWixCampaignMetrics", error: err.message });
+  }
+
+  return results;
+}
+
+/**
+ * Verifica novas campanhas de email e as envia ao monday.com.
+ * Evita duplicatas via coleção "SyncedCampaigns" no Wix Data.
+ */
+export async function syncEmailCampaigns() {
+  const results = { success: [], errors: [], skipped: 0 };
+
+  try {
+    const newCampaigns = await fetchNewEmailCampaigns();
+
+    if (newCampaigns.length === 0) {
+      console.log("ℹ️  Nenhuma nova campanha de email encontrada.");
+      return results;
+    }
+
+    for (const campaign of newCampaigns) {
+      try {
+        const cv   = buildColumnValues(campaign);
+        const item = await createMondayItem(campaign.name, cv);
+
+        await markCampaignAsSynced(campaign.campaignId);
+
+        results.success.push({ name: campaign.name, mondayId: item.id });
+        console.log(`✅ Email campaign sincronizada: ${item.name} (ID: ${item.id})`);
+      } catch (err) {
+        results.errors.push({ name: campaign.name, error: err.message });
+        console.error(`❌ Erro ao sincronizar "${campaign.name}":`, err.message);
+      }
+    }
+  } catch (err) {
+    console.error("Erro ao buscar campanhas de email:", err.message);
+    results.errors.push({ name: "fetchNewEmailCampaigns", error: err.message });
+  }
+
+  return results;
+}
+
+/**
+ * Job diário: executa ambas as sincronizações.
+ * Registrado em jobs.config → chama esta função.
+ */
+export async function dailyCampaignSync() {
+  console.log(`🔄 [dailyCampaignSync] Iniciando — ${new Date().toISOString()}`);
+
+  const [paid, email] = await Promise.allSettled([
+    syncPaidCampaigns(),
+    syncEmailCampaigns(),
+  ]);
+
+  const report = {
+    timestamp:     new Date().toISOString(),
+    paidCampaigns: paid.status  === "fulfilled" ? paid.value  : { error: paid.reason?.message },
+    emailCampaigns:email.status === "fulfilled" ? email.value : { error: email.reason?.message },
+  };
+
+  console.log("📊 Relatório diário:", JSON.stringify(report, null, 2));
+  return report;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  EXEMPLOS DE OBJETOS JSON (referência)
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * EXEMPLO — multiple_person (coluna Responsável):
+ *
+ * {
+ *   "personsAndTeams": [
+ *     { "id": 12345678, "kind": "person" },
+ *     { "id": 87654321, "kind": "person" }
+ *   ]
+ * }
+ *
+ * Como obter o ID do usuário monday:
+ *   query { users { id name email } }
+ *   → Rode no monday.com API Playground: https://monday.com/developers/v2
+ *
+ * ─────────────────────────────────────────────────────────────
+ *
+ * EXEMPLO — dropdown (coluna Segmento):
+ *
+ * {
+ *   "labels": ["B2B", "Newsletter"]
+ * }
+ *
+ * Os labels devem existir previamente no board.
+ * Para criar labels via API:
+ *   mutation { change_column_metadata(board_id: 18407785479, column_id: "dropdown_mm27d1dm", ...) }
+ *
+ * ─────────────────────────────────────────────────────────────
+ *
+ * EXEMPLO — color / status (coluna Status / Origem):
+ *
+ * { "label": "Ativa" }
+ *
+ * ─────────────────────────────────────────────────────────────
+ *
+ * EXEMPLO — date:
+ *
+ * { "date": "2025-04-08" }
+ */
